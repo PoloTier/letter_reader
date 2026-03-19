@@ -1,0 +1,2 @@
+[console_scripts]
+letter-reader = letter_reader.cli:main
