@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -24,6 +26,7 @@ DEFAULT_CROSSREF_DELAY = 1.0
 DEFAULT_OPENALEX_DELAY = 0.5
 DEFAULT_MAX_RETRIES = 4
 DEFAULT_OPENALEX_WORKERS = 1
+LEGACY_ACS_METADATA_DIRNAME = "acs-metadata"
 
 
 def _write_json(path: Path, payload: object) -> None:
@@ -38,6 +41,61 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False, sort_keys=False))
             handle.write("\n")
+
+
+def _load_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _legacy_metadata_root(output_dir: Path) -> Path | None:
+    parts = output_dir.parts
+    marker = ("sources", "acs", "metadata", "queries")
+    if len(parts) >= len(marker) and tuple(parts[-len(marker):]) == marker:
+        return Path(*parts[:-len(marker)]) / LEGACY_ACS_METADATA_DIRNAME
+    return None
+
+
+def migrate_legacy_acs_metadata_layout(
+    output_dir: Path,
+    progress: Callable[[str], None] | None = None,
+) -> dict:
+    output_dir = output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    legacy_root = _legacy_metadata_root(output_dir)
+    moved_queries = 0
+    rewritten_queries = 0
+
+    if legacy_root and legacy_root.exists():
+        for legacy_query_dir in sorted(child for child in legacy_root.iterdir() if child.is_dir() and (child / "items.json").exists()):
+            target_dir = output_dir / legacy_query_dir.name
+            if not target_dir.exists():
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(legacy_query_dir), str(target_dir))
+                moved_queries += 1
+
+    for query_dir in sorted(child for child in output_dir.iterdir() if child.is_dir() and (child / "items.json").exists()):
+        items_path = query_dir / "items.json"
+        payload = _load_json(items_path)
+        summary = dict(payload.get("summary") or {})
+        if summary.get("query_dir") != str(query_dir) or summary.get("provider") != "acs":
+            summary["query_dir"] = str(query_dir)
+            summary["provider"] = "acs"
+            _write_json(query_dir / "summary.json", summary)
+            _write_json(query_dir / "items.json", {"summary": summary, "items": payload.get("items", [])})
+            rewritten_queries += 1
+
+    migration = {
+        "queries_dir": str(output_dir),
+        "legacy_root": str(legacy_root) if legacy_root else "",
+        "moved_queries": moved_queries,
+        "rewritten_queries": rewritten_queries,
+    }
+    if progress and (moved_queries or rewritten_queries):
+        progress(
+            "Migrated ACS metadata layout: "
+            f"moved={moved_queries} rewritten={rewritten_queries}"
+        )
+    return migration
 
 
 def _request_json(url: str, timeout: int = 60, max_retries: int = DEFAULT_MAX_RETRIES) -> dict:
@@ -126,6 +184,20 @@ def _reconstruct_openalex_abstract(inverted_index: dict | None) -> str:
     return " ".join(positions_to_words[index] for index in sorted(positions_to_words))
 
 
+def _is_excluded_crossref_item(item: dict) -> bool:
+    doi = str(item.get("DOI") or "").strip().lower()
+    item_type = str(item.get("type") or "").strip().lower()
+    title = html_to_text((item.get("title") or [""])[0]).lower()
+
+    if item_type in {"component", "journal-issue", "journal-volume", "reference-entry"}:
+        return True
+    if doi and re.search(r"\.s\d+$", doi):
+        return True
+    if "supporting information" in title or "supplementary material" in title:
+        return True
+    return False
+
+
 def _openalex_by_doi(
     doi: str,
     mailto: str = DEFAULT_MAILTO,
@@ -202,9 +274,15 @@ def _crossref_query(
         url = CROSSREF_BASE + "?" + urllib.parse.urlencode(params)
         payload = _request_json(url)
         message = payload["message"]
-        items = message.get("items", [])
+        items = [item for item in message.get("items", []) if not _is_excluded_crossref_item(item)]
         if not items:
-            break
+            next_cursor = message.get("next-cursor")
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+            if crossref_delay > 0:
+                time.sleep(crossref_delay)
+            continue
         collected.extend(items)
         next_cursor = message.get("next-cursor")
         if not next_cursor or next_cursor == cursor:
@@ -285,6 +363,7 @@ def collect_acs_metadata(
     openalex_workers: int = DEFAULT_OPENALEX_WORKERS,
     progress: Callable[[str], None] | None = None,
 ) -> dict:
+    migrate_legacy_acs_metadata_layout(output_dir, progress=progress)
     if progress:
         progress("Querying Crossref for ACS metadata")
     crossref_items = _crossref_query(
@@ -444,7 +523,9 @@ def collect_acs_metadata(
 
     summary = {
         "built_at": datetime.now(timezone.utc).isoformat(),
+        "provider": "acs",
         "query": query,
+        "query_dir": str(query_dir),
         "rows_requested": rows,
         "rows_collected": len(result_rows),
         "from_pub_date": from_pub_date or "",

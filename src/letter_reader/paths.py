@@ -65,6 +65,11 @@ def default_output_dir(cwd: Path | None = None) -> Path:
     env_path = _env_path("LETTER_READER_OUTPUT")
     if env_path:
         return env_path
+    return (base / "output" / "library").resolve()
+
+
+def legacy_output_dir(cwd: Path | None = None) -> Path:
+    base = cwd or Path.cwd()
     return (base / "output" / "corpus").resolve()
 
 
@@ -87,7 +92,30 @@ def default_acs_output_dir(cwd: Path | None = None) -> Path:
     if env_path:
         return env_path
     base = cwd or Path.cwd()
-    return (base / "output" / "acs-metadata").resolve()
+    return (base / "output" / "sources" / "acs" / "metadata" / "queries").resolve()
+
+
+def default_acs_fulltext_dir(cwd: Path | None = None) -> Path:
+    env_path = _env_path("LETTER_READER_ACS_FULLTEXT")
+    if env_path:
+        return env_path
+    base = cwd or Path.cwd()
+    return (base / "output" / "sources" / "acs" / "fulltext" / "queries").resolve()
+
+
+def default_external_library_dir(cwd: Path | None = None) -> Path:
+    env_path = _env_path("LETTER_READER_EXTERNAL_LIBRARY")
+    if env_path:
+        return env_path
+    return default_output_dir(cwd)
+
+
+def default_global_index_path(cwd: Path | None = None) -> Path:
+    env_path = _env_path("LETTER_READER_GLOBAL_INDEX")
+    if env_path:
+        return env_path
+    base = cwd or Path.cwd()
+    return (base / "output" / "global.sqlite").resolve()
 
 
 def resolve_zotero_db(path: Path | None = None) -> Path:
@@ -116,6 +144,10 @@ def resolve_index_path(path: Path | None = None, cwd: Path | None = None) -> Pat
     resolved = _expand(path) if path else default_index_path(cwd)
     if resolved.exists():
         return resolved
+    if path is None:
+        legacy = legacy_output_dir(cwd) / "library.sqlite"
+        if legacy.exists():
+            return legacy
     raise FileNotFoundError(
         f"Could not find library index at {resolved}. Pass --index or run `letter-reader build` first."
     )
@@ -125,6 +157,10 @@ def resolve_vectors_dir(path: Path | None = None, cwd: Path | None = None) -> Pa
     resolved = _expand(path) if path else default_vectors_dir(cwd)
     if resolved.exists():
         return resolved
+    if path is None:
+        legacy = legacy_output_dir(cwd) / "vectors-lsa"
+        if legacy.exists():
+            return legacy
     raise FileNotFoundError(
         f"Could not find vector directory at {resolved}. Pass --vectors or run `letter-reader vectorize` first."
     )
@@ -136,3 +172,24 @@ def resolve_vectors_output_dir(path: Path | None = None, cwd: Path | None = None
 
 def resolve_acs_output_dir(path: Path | None = None, cwd: Path | None = None) -> Path:
     return _expand(path) if path else default_acs_output_dir(cwd)
+
+
+def resolve_acs_fulltext_output_dir(path: Path | None = None, cwd: Path | None = None) -> Path:
+    return _expand(path) if path else default_acs_fulltext_dir(cwd)
+
+
+def resolve_external_library_output_dir(path: Path | None = None, cwd: Path | None = None) -> Path:
+    return _expand(path) if path else default_external_library_dir(cwd)
+
+
+def resolve_global_index_path(path: Path | None = None, cwd: Path | None = None) -> Path:
+    resolved = _expand(path) if path else default_global_index_path(cwd)
+    if resolved.exists():
+        return resolved
+    raise FileNotFoundError(
+        f"Could not find global index at {resolved}. Run `letter-reader build`, `letter-reader collect`, or `letter-reader refresh` first."
+    )
+
+
+def resolve_global_index_output_path(path: Path | None = None, cwd: Path | None = None) -> Path:
+    return _expand(path) if path else default_global_index_path(cwd)
