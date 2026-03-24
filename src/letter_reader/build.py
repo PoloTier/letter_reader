@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .model import AttachmentRecord, PaperRecord
 from .metadata_collect import infer_provider
+from .record_schema import materialized_corpus_id, normalize_record_envelope
 from .scihub_fulltext import _paper_markdown as _scihub_paper_markdown
 from .text import ChunkRecord, chunk_text, slugify
 from .zotero import load_papers
@@ -55,6 +56,58 @@ def _read_jsonl(path: Path) -> list[dict]:
                 continue
             rows.append(json.loads(line))
     return rows
+
+
+def _rewrite_chunk_corpus_ids(chunks_path: Path, corpus_id: str) -> bool:
+    if not chunks_path.exists():
+        return False
+
+    rows = _read_jsonl(chunks_path)
+    changed = False
+    for row in rows:
+        order_index = int(row.get("order_index") or 0)
+        start_char = int(row.get("start_char") or 0)
+        end_char = int(row.get("end_char") or 0)
+        chunk_hash = sha256(f"{corpus_id}:{order_index}:{start_char}:{end_char}".encode("utf-8")).hexdigest()[:12]
+        expected_chunk_id = f"{corpus_id}-chunk-{order_index:03d}-{chunk_hash}"
+        if str(row.get("corpus_id") or "") != corpus_id:
+            row["corpus_id"] = corpus_id
+            changed = True
+        if str(row.get("chunk_id") or "") != expected_chunk_id:
+            row["chunk_id"] = expected_chunk_id
+            changed = True
+
+    if changed:
+        _write_jsonl(chunks_path, rows)
+    return changed
+
+
+def _rewrite_scihub_paper_markdown(metadata: dict) -> bool:
+    paths = dict(metadata.get("paths") or {})
+    paper_md_value = str(paths.get("paper_md") or "").strip()
+    source_metadata_value = str(paths.get("source_metadata_json") or "").strip()
+    if not paper_md_value or not source_metadata_value:
+        return False
+
+    paper_md_path = Path(paper_md_value)
+    source_metadata_path = Path(source_metadata_value)
+    renderable = {
+        **metadata,
+        "title": metadata.get("title") or "",
+        "doi": metadata.get("doi") or "",
+        "corpus_id": metadata.get("corpus_id") or "",
+        "date": metadata.get("date") or metadata.get("date_raw") or "",
+        "year": metadata.get("year") or "",
+        "citation": metadata.get("citation") or "",
+        "authors": metadata.get("authors") or [],
+        "abstract": metadata.get("abstract") or "",
+        "paths": paths,
+    }
+    paper_md_path.write_text(
+        _scihub_paper_markdown(renderable, source_metadata_path.parent.name, source_metadata_path),
+        encoding="utf-8",
+    )
+    return True
 
 
 def _paper_markdown(
@@ -194,9 +247,11 @@ def _metadata_payload(
     attachment_link_name: str | None,
 ) -> dict:
     text_sha = sha256(paper.normalized_text.encode("utf-8")).hexdigest() if paper.normalized_text else ""
-    return {
+    provider = infer_provider(paper.doi, "", paper.url) or "zotero"
+    payload = {
         "corpus_id": paper.corpus_id,
         "source": "zotero",
+        "provider": provider,
         "library_id": paper.library_id,
         "parent_item_id": paper.parent_item_id,
         "zotero_parent_key": paper.parent_key,
@@ -239,6 +294,20 @@ def _metadata_payload(
             "fulltext_sha256": text_sha,
         },
     }
+    return normalize_record_envelope(
+        payload,
+        availability="fulltext",
+        source="zotero",
+        provider=provider,
+        provenance={
+            "stage": "import",
+            "importer": "zotero",
+            "zotero_library_id": paper.library_id,
+            "zotero_parent_item_id": paper.parent_item_id,
+            "zotero_parent_key": paper.parent_key,
+        },
+        fallback_id=paper.corpus_id,
+    )
 
 
 def _load_imported_records(library_dir: Path | None) -> tuple[list[dict], list[dict]]:
@@ -271,7 +340,12 @@ def _load_imported_records(library_dir: Path | None) -> tuple[list[dict], list[d
         if (metadata.get("source") or "").strip().lower() == "zotero":
             continue
         metadata["source"] = metadata.get("source") or "external_fulltext"
-        dedupe_key = (metadata.get("doi") or "").strip().lower() or metadata.get("corpus_id") or str(metadata_path)
+        dedupe_key = (
+            str(metadata.get("paper_key") or "").strip().lower()
+            or (metadata.get("doi") or "").strip().lower()
+            or metadata.get("corpus_id")
+            or str(metadata_path)
+        )
         score = ((metadata.get("stats") or {}).get("fulltext_char_count") or 0, str(metadata_path))
         existing = selected.get(dedupe_key)
         if existing is None or score > existing["score"]:
@@ -297,31 +371,70 @@ def _normalize_imported_metadata(metadata: dict) -> tuple[dict, bool]:
     changed = False
 
     source = str(normalized.get("source") or "").strip().lower()
-    if source != "scihub_downloaded":
-        return normalized, changed
-
-    provider = str(normalized.get("provider") or "").strip().lower()
     source_record = dict(normalized.get("source_record") or {})
+    provider = str(normalized.get("provider") or "").strip().lower()
     if not provider or provider == "scihub":
-        provider = str(
+        inferred_provider = str(
             infer_provider(
                 str(normalized.get("doi") or ""),
                 str(source_record.get("publisher") or ""),
                 str(normalized.get("url") or ""),
             )
             or ""
-        ).strip().lower() or "external"
-        if provider != str(normalized.get("provider") or "").strip().lower():
+        ).strip().lower()
+        provider = inferred_provider or (provider if provider and provider != "scihub" else "")
+        if provider and provider != str(normalized.get("provider") or "").strip().lower():
             normalized["provider"] = provider
             changed = True
 
-    expected_source = f"{provider}_downloaded"
-    if source != expected_source:
-        normalized["source"] = expected_source
-        changed = True
+    if source == "scihub_downloaded":
+        expected_source = f"{provider}_downloaded"
+        if source != expected_source:
+            normalized["source"] = expected_source
+            changed = True
 
-    if str(normalized.get("download_via") or "").strip().lower() != "scihub":
-        normalized["download_via"] = "scihub"
+        if str(normalized.get("download_via") or "").strip().lower() != "scihub":
+            normalized["download_via"] = "scihub"
+            changed = True
+
+    corpus_id = str(normalized.get("corpus_id") or "").strip()
+    download_via = str(normalized.get("download_via") or "").strip().lower()
+    if corpus_id.startswith("scihub-") and download_via == "scihub":
+        expected_corpus_id = materialized_corpus_id(
+            provider=provider,
+            doi=str(normalized.get("doi") or ""),
+            title=str(normalized.get("title") or ""),
+            journal=str(normalized.get("publication_title") or ""),
+            year=str(normalized.get("year") or ""),
+            url=str(
+                normalized.get("url")
+                or normalized.get("landing_page_url")
+                or normalized.get("doi_url")
+                or ""
+            ),
+            fallback_id=corpus_id,
+        )
+        if expected_corpus_id != corpus_id:
+            normalized["corpus_id"] = expected_corpus_id
+            changed = True
+
+    envelope = normalize_record_envelope(
+        normalized,
+        availability="fulltext",
+        source=str(normalized.get("source") or "external_fulltext"),
+        provider=str(normalized.get("provider") or provider or ""),
+        download_via=str(normalized.get("download_via") or ""),
+        provenance={
+            "stage": "fetch" if str(normalized.get("source") or "").strip().lower() != "zotero" else "import",
+            "query": str(source_record.get("query") or ""),
+            "source_metadata_json": str(((normalized.get("paths") or {}).get("source_metadata_json") or "")),
+            "in_zotero": bool(source_record.get("in_zotero")),
+            "has_local_pdf": bool(source_record.get("has_local_pdf")),
+        },
+        fallback_id=str(normalized.get("corpus_id") or ""),
+    )
+    if envelope != normalized:
+        normalized = envelope
         changed = True
 
     return normalized, changed
@@ -342,6 +455,18 @@ def _load_materialized_records(library_dir: Path) -> tuple[list[dict], list[dict
 
     for metadata_path in sorted(papers_dir.glob("*/metadata.json")):
         metadata = _read_json(metadata_path)
+        original_corpus_id = str(metadata.get("corpus_id") or "").strip()
+        metadata, normalized = _normalize_imported_metadata(metadata)
+        rewritten_chunks = False
+        rewritten_markdown = False
+        new_corpus_id = str(metadata.get("corpus_id") or "").strip()
+        if new_corpus_id and new_corpus_id != original_corpus_id:
+            chunks_path = Path(((metadata.get("paths") or {}).get("chunks_jsonl") or ""))
+            rewritten_chunks = _rewrite_chunk_corpus_ids(chunks_path, new_corpus_id)
+        if normalized and str(metadata.get("download_via") or "").strip().lower() == "scihub":
+            rewritten_markdown = _rewrite_scihub_paper_markdown(metadata)
+        if normalized or rewritten_chunks or rewritten_markdown:
+            _write_json(metadata_path, metadata)
         corpus_id = str(metadata.get("corpus_id") or metadata_path)
         if corpus_id in seen_corpus_ids:
             continue
@@ -364,7 +489,12 @@ def _create_index(db_path: Path) -> sqlite3.Connection:
         """
         CREATE TABLE papers (
             corpus_id TEXT PRIMARY KEY,
+            paper_key TEXT NOT NULL,
+            record_type TEXT NOT NULL,
+            availability TEXT NOT NULL,
             source TEXT NOT NULL,
+            provider TEXT,
+            download_via TEXT,
             title TEXT NOT NULL,
             citation TEXT NOT NULL,
             year TEXT,
@@ -387,6 +517,7 @@ def _create_index(db_path: Path) -> sqlite3.Connection:
             fulltext_path TEXT,
             attachment_path TEXT,
             source_attachment_path TEXT,
+            provenance_json TEXT,
             fulltext_char_count INTEGER,
             chunk_count INTEGER
         )
@@ -451,18 +582,24 @@ def _insert_index_rows(
         connection.execute(
             """
             INSERT INTO papers (
-                corpus_id, source, title, citation, year, date_value, doi, item_type,
+                corpus_id, paper_key, record_type, availability, source, provider, download_via,
+                title, citation, year, date_value, doi, item_type,
                 publication_title, abstract, authors_json, authors_text,
                 tags_json, tags_text, collections_json, collections_text,
                 notes_text, annotations_text, zotero_parent_key, paper_path,
                 metadata_path, fulltext_path, attachment_path, source_attachment_path,
-                fulltext_char_count, chunk_count
+                provenance_json, fulltext_char_count, chunk_count
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 metadata["corpus_id"],
+                metadata.get("paper_key") or metadata["corpus_id"],
+                metadata.get("record_type") or "paper",
+                metadata.get("availability") or "fulltext",
                 metadata.get("source") or "zotero",
+                metadata.get("provider") or "",
+                metadata.get("download_via") or "",
                 metadata["title"],
                 metadata["citation"],
                 metadata["year"],
@@ -501,6 +638,7 @@ def _insert_index_rows(
                 metadata["paths"]["fulltext_txt"],
                 metadata["paths"]["primary_attachment"],
                 metadata["paths"]["source_attachment"],
+                json.dumps(metadata.get("provenance") or {}, ensure_ascii=False),
                 metadata["stats"]["fulltext_char_count"],
                 metadata["stats"]["chunk_count"],
             ),
@@ -588,7 +726,12 @@ def _manifest_row(metadata: dict) -> dict:
     stats = metadata.get("stats") or {}
     return {
         "corpus_id": metadata.get("corpus_id") or "",
+        "paper_key": metadata.get("paper_key") or "",
+        "record_type": metadata.get("record_type") or "paper",
+        "availability": metadata.get("availability") or "fulltext",
         "source": metadata.get("source") or "zotero",
+        "provider": metadata.get("provider") or "",
+        "download_via": metadata.get("download_via") or "",
         "title": metadata.get("title") or "",
         "year": metadata.get("year") or "",
         "doi": metadata.get("doi") or "",
@@ -608,31 +751,32 @@ def _write_agent_readme(instructions_path: Path) -> None:
             [
                 "# Agent Entry Point",
                 "",
-                "Use this library in three steps:",
+                "Use this corpus in three steps:",
                 "",
-                "1. Search `library.sqlite` with the `letter-reader search` command.",
+                "1. Search the paper-level global index with `letter-reader search`.",
                 "2. Open the matched paper's `paper.md` for metadata, notes, and annotations.",
                 "3. Open the matched paper's `fulltext.txt` when you need the normalized full text, and use `chunks.jsonl` when you need stable spans.",
                 "",
                 "Important files:",
                 "",
                 "- `manifest.jsonl`: one paper per line",
-                "- `chunks.jsonl`: one chunk per line for the whole library",
+                "- `chunks.jsonl`: one chunk per line for the whole corpus",
                 "- `library.sqlite`: SQLite tables plus FTS5 indexes",
                 "- `papers/*/metadata.json`: structured record",
                 "- `papers/*/paper.md`: agent-friendly reading view",
                 "- `papers/*/fulltext.txt`: normalized attachment text",
                 "- `papers/*/chunks.jsonl`: chunk spans into `fulltext.txt`",
-                "- `papers/*` contains both Zotero-backed papers and imported fulltext papers in one canonical library.",
+                "- `papers/*` contains both imported full text and optionally Zotero-imported papers in one canonical corpus.",
                 "",
                 "Search strategy:",
                 "",
-                "- Use BM25/FTS first for precision and traceability.",
+                "- Use `letter-reader search` for paper-level discovery.",
+                "- Use `letter-reader search-chunks` when you need precise chunk-level hits.",
                 "- Optional vector layer: run `letter-reader vectorize --index library.sqlite --output vectors-lsa --backend lsa`.",
                 "- Optional hybrid search: run `letter-reader hybrid-search --index library.sqlite --vectors vectors-lsa \"your query\"`.",
                 "- Optional paper-level entrypoint: run `letter-reader ask --index library.sqlite --vectors vectors-lsa \"your question\" --papers 10`.",
                 "- Add embedding or hybrid retrieval on top later if you need stronger semantic recall across larger corpora.",
-                "- Keep Zotero as the source of truth for bibliographic metadata; this library is the AI-facing read layer.",
+                "- Zotero is optional in this setup; the canonical corpus can also be built from collected metadata and fetched PDFs.",
                 "",
             ]
         )

@@ -26,6 +26,7 @@ from .acs_fulltext import (
     external_library_papers_dir,
 )
 from .metadata_collect import infer_provider
+from .record_schema import materialized_corpus_id, normalize_record_envelope
 
 
 SCIHUB_PROVIDER = "scihub"
@@ -80,8 +81,16 @@ def _provider_label(provider: str, publisher: str = "") -> str:
     return slug.replace("-", " ")
 
 
-def _scihub_corpus_id(key: str) -> str:
-    return f"scihub-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
+def _corpus_id_for_item(item: dict, provider: str) -> str:
+    return materialized_corpus_id(
+        provider=provider,
+        doi=str(item.get("doi") or ""),
+        title=str(item.get("title") or ""),
+        journal=str(item.get("journal") or ""),
+        year=str(item.get("year") or ""),
+        url=str(item.get("url") or item.get("landing_page_url") or item.get("doi_url") or ""),
+        fallback_id=str(item.get("corpus_id") or ""),
+    )
 
 
 def _extract_pdf_url_from_html(html: str) -> str | None:
@@ -261,7 +270,7 @@ def _metadata_payload(
     provider_label = _provider_label(provider, str(item.get("publisher") or ""))
     download_via = _download_via(item)
     paths = _materialized_paths(paper_dir, source_metadata_path)
-    return {
+    payload = {
         "corpus_id": corpus_id,
         "source": _download_source(provider),
         "provider": provider,
@@ -325,6 +334,21 @@ def _metadata_payload(
             "zotero_key": item.get("zotero_key") or "",
         },
     }
+    return normalize_record_envelope(
+        payload,
+        availability="fulltext",
+        source=_download_source(provider),
+        provider=provider,
+        download_via=download_via,
+        provenance={
+            "stage": "fetch",
+            "query": item.get("query") or "",
+            "source_metadata_json": str(source_metadata_path),
+            "in_zotero": bool(item.get("in_zotero")),
+            "has_local_pdf": bool(item.get("has_local_pdf")),
+        },
+        fallback_id=corpus_id,
+    )
 
 
 def _materialize_scihub_item(
@@ -341,8 +365,7 @@ def _materialize_scihub_item(
     title = item.get("title") or ""
     provider = _source_provider(item)
     download_via = _download_via(item)
-    identity = doi or title
-    corpus_id = _scihub_corpus_id(identity)
+    corpus_id = _corpus_id_for_item(item, provider)
     paper_dir = library_papers_dir / _doi_slug(doi or title or corpus_id)
 
     pdf_path = paper_dir / "source.pdf"
@@ -598,7 +621,7 @@ def hydrate_scihub_fulltext(
                 "download_via": download_via,
                 "status": "reused_existing",
                 "reason": "Reused previously downloaded PDF from the canonical library.",
-                "corpus_id": existing.get("corpus_id") or _scihub_corpus_id(doi),
+                "corpus_id": existing.get("corpus_id") or _corpus_id_for_item(item, provider),
                 "pdf_url": existing.get("pdf_url") or "",
                 "resolved_url": existing.get("resolved_url") or "",
                 "http_status": existing.get("http_status") or 200,

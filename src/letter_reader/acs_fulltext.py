@@ -14,6 +14,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .record_schema import normalize_record_envelope
 from .text import chunk_text, normalize_fulltext, slugify
 
 
@@ -144,7 +145,7 @@ def _legacy_fulltext_root(query_output_dir: Path, external_library_dir: Path) ->
 def _legacy_external_library_root(library_dir: Path) -> Path:
     fallback = library_dir.parent / LEGACY_EXTERNAL_LIBRARY_DIRNAME
     parts = library_dir.parts
-    if parts and parts[-1] == "library":
+    if parts and parts[-1] in {"library", "corpus"}:
         return Path(*parts[:-1]) / LEGACY_EXTERNAL_LIBRARY_DIRNAME
     return fallback
 
@@ -542,10 +543,11 @@ def _metadata_payload(
     chunk_rows: list[dict],
     fulltext: str,
 ) -> dict:
-    return {
+    payload = {
         "corpus_id": corpus_id,
         "source": "acs_downloaded",
         "provider": ACS_PROVIDER,
+        "download_via": ACS_PROVIDER,
         "library_id": 0,
         "parent_item_id": 0,
         "zotero_parent_key": "",
@@ -613,6 +615,21 @@ def _metadata_payload(
             "zotero_key": item.get("zotero_key") or "",
         },
     }
+    return normalize_record_envelope(
+        payload,
+        availability="fulltext",
+        source="acs_downloaded",
+        provider=ACS_PROVIDER,
+        download_via=ACS_PROVIDER,
+        provenance={
+            "stage": "fetch",
+            "query": item.get("query") or "",
+            "source_metadata_json": str(source_metadata_path),
+            "in_zotero": bool(item.get("in_zotero")),
+            "has_local_pdf": bool(item.get("has_local_pdf")),
+        },
+        fallback_id=corpus_id,
+    )
 
 
 def _materialize_item(

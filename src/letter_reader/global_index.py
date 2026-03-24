@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .acs_metadata import migrate_legacy_acs_metadata_layout
+from .record_schema import normalize_record_envelope
 from .search import compile_fts_query
 from .source_layout import (
     iter_metadata_items,
@@ -69,7 +70,11 @@ def _init_schema(connection: sqlite3.Connection) -> None:
         """
         CREATE TABLE records (
             record_id TEXT PRIMARY KEY,
+            paper_key TEXT NOT NULL,
+            record_type TEXT NOT NULL,
             source TEXT NOT NULL,
+            provider TEXT,
+            download_via TEXT,
             availability TEXT NOT NULL,
             dedupe_key TEXT NOT NULL,
             title TEXT NOT NULL,
@@ -113,35 +118,23 @@ def _corpus_records(corpus_index_path: Path) -> list[dict]:
     try:
         rows = connection.execute(
             """
-            SELECT
-                corpus_id,
-                source,
-                title,
-                citation,
-                abstract,
-                authors_text,
-                publication_title,
-                year,
-                date_value,
-                doi,
-                paper_path,
-                metadata_path,
-                fulltext_path,
-                source_attachment_path
+            SELECT *
             FROM papers
             """
         ).fetchall()
         records: list[dict] = []
         for row in rows:
+            row_dict = dict(row)
             doi = (row["doi"] or "").strip().lower()
             record_source = row["source"] or "zotero"
-            dedupe_key = doi or f"{record_source}:{row['corpus_id']}"
-            records.append(
+            record = normalize_record_envelope(
                 {
                     "record_id": f"{record_source}:{row['corpus_id']}",
                     "source": record_source,
-                    "availability": "fulltext",
-                    "dedupe_key": dedupe_key,
+                    "provider": row_dict.get("provider") or "",
+                    "download_via": row_dict.get("download_via") or "",
+                    "record_type": row_dict.get("record_type") or "paper",
+                    "availability": row_dict.get("availability") or "fulltext",
                     "title": row["title"] or "",
                     "citation": row["citation"] or "",
                     "abstract": row["abstract"] or "",
@@ -159,8 +152,16 @@ def _corpus_records(corpus_index_path: Path) -> list[dict]:
                     "in_zotero": 1 if record_source == "zotero" else 0,
                     "has_local_pdf": 1,
                     "source_path": str(corpus_index_path),
-                }
+                    "paper_key": row_dict.get("paper_key") or "",
+                },
+                availability="fulltext",
+                source=record_source,
+                provider=str(row_dict.get("provider") or ""),
+                download_via=str(row_dict.get("download_via") or ""),
+                fallback_id=str(row["corpus_id"]),
             )
+            record["dedupe_key"] = record["paper_key"]
+            records.append(record)
         return records
     finally:
         connection.close()
@@ -177,15 +178,18 @@ def _metadata_records(items_path: Path) -> list[dict]:
         source_name = f"{provider_name}_metadata"
         doi = str(item.get("doi") or "").strip().lower()
         title = str(item.get("title") or "").strip()
+        paper_key = str(item.get("paper_key") or "")
         key_fragment = doi or _stable_id_fragment(query_text, query_slug, title)
-        dedupe_key = doi or f"{source_name}:{key_fragment}"
         record_id = f"{source_name}:{query_slug}:{key_fragment}"
-        records.append(
+        record = normalize_record_envelope(
             {
                 "record_id": record_id,
+                "paper_key": paper_key,
                 "source": source_name,
-                "availability": "metadata_only",
-                "dedupe_key": dedupe_key,
+                "provider": provider_name,
+                "download_via": str(item.get("download_via") or ""),
+                "record_type": item.get("record_type") or "paper",
+                "availability": item.get("availability") or "metadata_only",
                 "title": title,
                 "citation": item.get("citation") or "",
                 "abstract": item.get("abstract") or "",
@@ -203,8 +207,15 @@ def _metadata_records(items_path: Path) -> list[dict]:
                 "in_zotero": 1 if item.get("in_zotero") else 0,
                 "has_local_pdf": 1 if item.get("has_local_pdf") else 0,
                 "source_path": str(items_path),
-            }
+            },
+            availability="metadata_only",
+            source=source_name,
+            provider=provider_name,
+            download_via=str(item.get("download_via") or ""),
+            fallback_id=key_fragment,
         )
+        record["dedupe_key"] = record["paper_key"]
+        records.append(record)
     return records
 
 
@@ -310,16 +321,20 @@ def build_global_index(
             connection.execute(
                 """
                 INSERT INTO records (
-                    record_id, source, availability, dedupe_key, title, citation, abstract,
+                    record_id, paper_key, record_type, source, provider, download_via, availability, dedupe_key, title, citation, abstract,
                     authors_text, journal, year, publication_date, doi, url, paper_path,
                     metadata_path, fulltext_path, source_attachment_path, query_text,
                     in_zotero, has_local_pdf, source_path
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record["record_id"],
+                    record["paper_key"],
+                    record.get("record_type") or "paper",
                     record["source"],
+                    record.get("provider") or "",
+                    record.get("download_via") or "",
                     record["availability"],
                     record["dedupe_key"],
                     record["title"],
@@ -397,7 +412,11 @@ def search_global_papers(
             """
             SELECT
                 r.record_id,
+                r.paper_key,
+                r.record_type,
                 r.source,
+                r.provider,
+                r.download_via,
                 r.availability,
                 r.title,
                 r.citation,

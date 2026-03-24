@@ -28,6 +28,7 @@ from .acs_fulltext import (
     _write_jsonl,
     external_library_papers_dir,
 )
+from .record_schema import normalize_record_envelope
 
 
 ARXIV_PROVIDER = "arxiv"
@@ -117,10 +118,11 @@ def _metadata_payload(
 ) -> dict:
     provider_label = _provider_label(provider)
     paths = _materialized_paths(paper_dir, source_metadata_path)
-    return {
+    payload = {
         "corpus_id": corpus_id,
         "source": f"{provider}_downloaded",
         "provider": provider,
+        "download_via": provider,
         "library_id": 0,
         "parent_item_id": 0,
         "zotero_parent_key": "",
@@ -179,6 +181,21 @@ def _metadata_payload(
             "zotero_key": item.get("zotero_key") or "",
         },
     }
+    return normalize_record_envelope(
+        payload,
+        availability="fulltext",
+        source=f"{provider}_downloaded",
+        provider=provider,
+        download_via=provider,
+        provenance={
+            "stage": "fetch",
+            "query": item.get("query") or "",
+            "source_metadata_json": str(source_metadata_path),
+            "in_zotero": bool(item.get("in_zotero")),
+            "has_local_pdf": bool(item.get("has_local_pdf")),
+        },
+        fallback_id=corpus_id,
+    )
 
 
 def _arxiv_id_from_item(item: dict) -> str:

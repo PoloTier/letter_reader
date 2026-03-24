@@ -23,6 +23,7 @@ from .acs_metadata import (
     _write_jsonl,
     _zotero_doi_status,
 )
+from .record_schema import canonical_paper_key, normalize_record_envelope
 from .source_layout import metadata_query_dir
 from .text import extract_year, html_to_text, slugify
 
@@ -182,6 +183,10 @@ def infer_provider(doi: str, publisher: str, url: str) -> str:
 
 
 def _row_identity(row: dict) -> tuple[str, str]:
+    paper_key = str(row.get("paper_key") or "").strip().lower()
+    if paper_key:
+        return ("paper_key", paper_key)
+
     doi = str(row.get("doi") or "").strip().lower()
     if doi:
         return ("doi", doi)
@@ -384,6 +389,22 @@ def collect_metadata(
         preserved = existing_row_state.get(_row_identity(row), {})
         if preserved:
             row.update(preserved)
+        row = normalize_record_envelope(
+            row,
+            availability="metadata_only",
+            source=f"{provider_name}_metadata",
+            provider=provider_name,
+            provenance={
+                "stage": "collect",
+                "query": query,
+                "publisher": publisher_name,
+                "abstract_source": row.get("abstract_source") or "",
+                "crossref_score": row.get("crossref_score"),
+                "openalex_id": row.get("openalex_id") or "",
+                "in_zotero": bool(row.get("in_zotero")),
+                "has_local_pdf": bool(row.get("has_local_pdf")),
+            },
+        )
         rows_out.append(row)
 
         if not crossref_abstract and doi:
@@ -464,27 +485,22 @@ def collect_metadata(
                     )
 
     deduped: dict[str, dict] = {}
-    fallback_seen: set[str] = set()
     ordered_rows: list[dict] = []
     for row in rows_out:
-        doi = row["doi"]
-        if doi:
-            existing = deduped.get(doi)
-            if existing is None or (row.get("crossref_score") or 0) > (existing.get("crossref_score") or 0):
-                deduped[doi] = row
-            continue
-
-        fallback_key = "||".join(
-            [
-                row.get("provider") or "",
-                row.get("title") or "",
-                row.get("journal") or "",
-                row.get("year") or "",
-            ]
-        ).strip().lower()
-        if fallback_key and fallback_key not in fallback_seen:
-            fallback_seen.add(fallback_key)
-            ordered_rows.append(row)
+        paper_key = str(
+            row.get("paper_key")
+            or canonical_paper_key(
+                doi=str(row.get("doi") or ""),
+                title=str(row.get("title") or ""),
+                journal=str(row.get("journal") or row.get("venue") or ""),
+                year=str(row.get("year") or ""),
+                provider=str(row.get("provider") or ""),
+                url=str(row.get("url") or row.get("landing_page_url") or row.get("doi_url") or ""),
+            )
+        )
+        existing = deduped.get(paper_key)
+        if existing is None or (row.get("crossref_score") or 0) > (existing.get("crossref_score") or 0):
+            deduped[paper_key] = row
 
     ordered_rows.extend(deduped.values())
     result_rows = sorted(

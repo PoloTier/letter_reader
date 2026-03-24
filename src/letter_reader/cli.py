@@ -217,8 +217,8 @@ def _metadata_root(output_root: Path) -> Path:
     return metadata_queries_dir(output_root)
 
 
-def _default_library_dir(output_root: Path) -> Path:
-    return output_root / "library"
+def _default_corpus_dir(output_root: Path) -> Path:
+    return output_root / "corpus"
 
 
 def _default_output_root() -> Path:
@@ -319,6 +319,17 @@ def _rewrite_collect_acs_alias(argv: list[str]) -> list[str]:
     return rewritten
 
 
+def _existing_corpus_index(output_root: Path) -> Path:
+    candidates = [
+        output_root / "corpus" / "library.sqlite",
+        output_root / "library" / "library.sqlite",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
+
+
 def _build_command(args: argparse.Namespace) -> int:
     zotero_db = resolve_zotero_db(args.zotero_db)
     storage_dir = resolve_storage_dir(args.storage, zotero_db=zotero_db)
@@ -326,7 +337,7 @@ def _build_command(args: argparse.Namespace) -> int:
     output_root = output_dir.parent
     _status(f"Using Zotero DB: {zotero_db}")
     _status(f"Using storage: {storage_dir}")
-    _status(f"Building library into: {output_dir}")
+    _status(f"Importing Zotero papers into corpus: {output_dir}")
     global_index_path = resolve_global_index_output_path(args.global_index) if args.global_index else output_root / "global.sqlite"
     result = build_corpus(
         zotero_db=zotero_db,
@@ -341,8 +352,8 @@ def _build_command(args: argparse.Namespace) -> int:
         metadata_dir=_metadata_root(output_root),
         progress=_status,
     )
-    _status("Library build complete")
-    print(json.dumps({"build": result, "global_index": global_result}, ensure_ascii=False, indent=2))
+    _status("Zotero import complete")
+    print(json.dumps({"import_zotero": result, "global_index": global_result}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -382,11 +393,12 @@ def _collect_command(args: argparse.Namespace) -> int:
     )
     global_result = build_global_index(
         global_index_path=global_index_path,
-        corpus_index_path=(metadata_root.parent / "library" / "library.sqlite"),
+        corpus_index_path=_existing_corpus_index(metadata_root.parent),
         metadata_dir=metadata_root,
         progress=_status,
     )
     _status("Metadata collection complete")
+    _status(f"Next: letter-reader fetch {result['query_dir']}")
     print(json.dumps({"collect": result, "global_index": global_result}, ensure_ascii=False, indent=2))
     return 0
 
@@ -432,6 +444,13 @@ def _search_papers_command(args: argparse.Namespace) -> int:
     for row in results:
         print(f"{row['record_id']}  score={row['score']:.4f}")
         print(f"  source: {row['source']}  availability: {row['availability']}")
+        if row.get("provider") or row.get("download_via"):
+            print(
+                f"  provider: {row.get('provider') or '-'}"
+                f"  download_via: {row.get('download_via') or '-'}"
+            )
+        if row.get("paper_key"):
+            print(f"  paper_key: {row['paper_key']}")
         print(f"  title: {row['title']}")
         if row["year"] or row["doi"]:
             print(f"  year: {row['year'] or '-'}  doi: {row['doi'] or '-'}")
@@ -597,7 +616,7 @@ def _refresh_command(args: argparse.Namespace) -> int:
 
     _status(f"Using Zotero DB: {zotero_db}")
     _status(f"Using storage: {storage_dir}")
-    _status(f"Building library into: {output_dir}")
+    _status(f"Importing Zotero papers into corpus: {output_dir}")
     build_result = build_corpus(
         zotero_db=zotero_db,
         storage_dir=storage_dir,
@@ -682,7 +701,7 @@ def _hydrate_command(args: argparse.Namespace) -> int:
     external_library_dir = (
         resolve_external_library_output_dir(args.library)
         if args.library
-        else _default_library_dir(output_root)
+        else _default_corpus_dir(output_root)
     )
     curl_context = _load_curl_context(args.curl_file)
     explicit_headers = _parse_headers(args.header)
@@ -695,9 +714,9 @@ def _hydrate_command(args: argparse.Namespace) -> int:
     original_items = [dict(item) for item in (payload.get("items") or [])]
     selected_items = original_items[: max(0, int(args.limit))] if args.limit is not None else list(original_items)
 
-    _status(f"Hydrating fulltext from: {metadata_items_path}")
+    _status(f"Fetching fulltext from: {metadata_items_path}")
     _status(f"Updating metadata query in place: {metadata_query_dir}")
-    _status(f"Writing canonical library papers into: {external_library_dir}")
+    _status(f"Writing canonical corpus papers into: {external_library_dir}")
     if args.cookie_file:
         _status(f"Using cookie jar: {args.cookie_file.expanduser().resolve()}")
     if args.curl_file:
@@ -707,7 +726,7 @@ def _hydrate_command(args: argparse.Namespace) -> int:
         if not curl_context["cookie_header"] and not args.cookie_file and not args.cookie_header:
             _status(
                 "Warning: the provided --curl-file did not include any Cookie header. "
-                "If ACS requires a logged-in session, hydrate will likely be redirected to /action/cookieAbsent."
+                "If ACS requires a logged-in session, fetch will likely be redirected to /action/cookieAbsent."
             )
 
     grouped_items: dict[str, list[dict]] = {}
@@ -721,7 +740,7 @@ def _hydrate_command(args: argparse.Namespace) -> int:
         row["_hydrate_order"] = index - 1
         provider_counts[provider] = provider_counts.get(provider, 0) + 1
         _status(
-            f"[{index}/{len(selected_items)}] Preparing hydrate "
+            f"[{index}/{len(selected_items)}] Preparing fetch "
             f"for {row.get('doi') or 'no-doi'} | {(row.get('title') or '')[:160]} | provider={provider}"
         )
 
@@ -886,7 +905,7 @@ def _hydrate_command(args: argparse.Namespace) -> int:
     _status(f"Updated metadata manifest in place: {metadata_query_dir}")
 
     payload_out: dict[str, object] = {
-        "hydrate": {
+        "fetch": {
             "metadata_query_dir": str(metadata_query_dir),
             "summary": hydration_summary,
         }
@@ -902,7 +921,7 @@ def _hydrate_command(args: argparse.Namespace) -> int:
         else output_root / "global.sqlite"
     )
 
-    _status(f"Rebuilding materialized library indexes from: {external_library_dir}")
+    _status(f"Rebuilding materialized corpus indexes from: {external_library_dir}")
     reindex_result = rebuild_materialized_library(output_dir=external_library_dir)
     payload_out["reindex"] = reindex_result
 
@@ -929,13 +948,14 @@ def _hydrate_command(args: argparse.Namespace) -> int:
             progress=_status,
         )
 
+    _status("Fetch complete. Next: letter-reader search \"your keyword query\"")
     print(json.dumps(payload_out, ensure_ascii=False, indent=2))
     return 0
 
 
 def _add_hydrate_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("metadata", type=Path, help="Path to output/metadata/<query-dir> or its items.json")
-    parser.add_argument("--library", type=Path, help="Canonical shared paper library. Defaults to ./output/library")
+    parser.add_argument("--corpus", "--library", dest="library", type=Path, help="Canonical shared paper corpus. Defaults to ./output/corpus")
     parser.add_argument("--limit", type=int, help="Only process the first N metadata records")
     parser.add_argument("--chunk-size", type=int, default=1800, help="Target chunk size in characters")
     parser.add_argument("--workers", type=int, default=1, help="Number of download workers. Default stays at 1.")
@@ -969,10 +989,10 @@ def _add_hydrate_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Use Sci-Hub as a fallback for providers without a native downloader (aip, rsc, wiley, etc.)",
     )
-    parser.add_argument("--no-reindex", action="store_true", help="Do not rebuild library/global search indexes after downloading")
+    parser.add_argument("--no-reindex", action="store_true", help="Do not rebuild corpus/global search indexes after downloading")
     parser.add_argument("--global-index", type=Path, help="Unified paper index path. Defaults to ./output/global.sqlite")
-    parser.add_argument("--rebuild-vectors", action="store_true", help="Also rebuild vectors after library index rebuild")
-    parser.add_argument("--vectors", type=Path, help="Vector output directory. Defaults to <library>/vectors-lsa")
+    parser.add_argument("--rebuild-vectors", action="store_true", help="Also rebuild vectors after corpus index rebuild")
+    parser.add_argument("--vectors", type=Path, help="Vector output directory. Defaults to <corpus>/vectors-lsa")
     parser.add_argument(
         "--backend",
         choices=["lsa", "sentence-transformers"],
@@ -990,13 +1010,63 @@ def _add_hydrate_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Build an AI-agent-friendly literature library from Zotero and imported full text.")
+    parser = argparse.ArgumentParser(
+        description="Three-step literature collector: collect -> fetch -> search.",
+        epilog=(
+            "Primary workflow:\n"
+            "  letter-reader collect \"keyword query\"\n"
+            "  letter-reader fetch output/metadata/<query-dir>\n"
+            "  letter-reader search \"keyword query\""
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    build_parser = subparsers.add_parser("build", help="Build a unified library from Zotero.")
+    collect_parser = subparsers.add_parser(
+        "collect",
+        help="Primary: search remote metadata for a topic and store the result set locally.",
+    )
+    collect_parser.add_argument("query", help="Topic query, for example 'cis-stilbene photodynamics'")
+    collect_parser.add_argument("--output", type=Path, help="Metadata query root directory. Defaults to ./output/metadata")
+    collect_parser.add_argument("--rows", type=int, default=100, help="How many metadata records to collect")
+    collect_parser.add_argument("--from-pub-date", help="Optional lower publication date bound, YYYY-MM-DD")
+    collect_parser.add_argument("--until-pub-date", help="Optional upper publication date bound, YYYY-MM-DD")
+    collect_parser.add_argument("--provider", help="Optional provider filter such as acs or aip")
+    collect_parser.add_argument("--zotero-db", type=Path, help="Optional path to zotero.sqlite for local-library status checks")
+    collect_parser.add_argument("--mailto", default="metadata@example.com", help="Contact email passed to metadata APIs")
+    collect_parser.add_argument("--crossref-delay", type=float, default=1.0, help="Seconds to sleep between Crossref page requests")
+    collect_parser.add_argument("--openalex-delay", type=float, default=0.5, help="Seconds to sleep between OpenAlex lookups")
+    collect_parser.add_argument("--openalex-workers", type=int, default=1, help="Number of OpenAlex lookup workers. Default stays at 1.")
+    collect_parser.add_argument("--global-index", type=Path, help="Unified paper index path. Defaults to ./output/global.sqlite")
+    collect_parser.set_defaults(func=_collect_command)
+
+    hydrate_parser = subparsers.add_parser(
+        "fetch",
+        aliases=["hydrate"],
+        help="Primary: download PDFs and extract full text into the local corpus.",
+    )
+    _add_hydrate_arguments(hydrate_parser)
+    hydrate_parser.set_defaults(func=_hydrate_command)
+
+    search_parser = subparsers.add_parser(
+        "search",
+        aliases=["search-papers"],
+        help="Primary: search papers already known to the local corpus and global index.",
+    )
+    search_parser.add_argument("--global-index", type=Path, help="Path to the unified paper index. Defaults to ./output/global.sqlite")
+    search_parser.add_argument("query", help="Paper-level search query")
+    search_parser.add_argument("--limit", type=int, default=10, help="Maximum number of matches")
+    search_parser.add_argument("--json", action="store_true", help="Emit JSON results")
+    search_parser.set_defaults(func=_search_papers_command)
+
+    build_parser = subparsers.add_parser(
+        "import-zotero",
+        aliases=["build"],
+        help="Secondary: import Zotero attachments and metadata into the local corpus.",
+    )
     build_parser.add_argument("--zotero-db", type=Path, help="Path to zotero.sqlite. Auto-discovered if omitted.")
     build_parser.add_argument("--storage", type=Path, help="Path to Zotero storage/. Auto-discovered if omitted.")
-    build_parser.add_argument("--output", type=Path, help="Output directory for the unified library. Defaults to ./output/library")
+    build_parser.add_argument("--output", type=Path, help="Output directory for the canonical corpus. Defaults to ./output/corpus")
     build_parser.add_argument("--global-index", type=Path, help="Unified paper index path. Defaults to ./output/global.sqlite")
     build_parser.add_argument("--chunk-size", type=int, default=1800, help="Target chunk size in characters")
     build_parser.add_argument(
@@ -1006,11 +1076,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build_parser.set_defaults(func=_build_command)
 
-    refresh_parser = subparsers.add_parser("refresh", help="Rebuild the unified library and the vector index in one command.")
+    refresh_parser = subparsers.add_parser("refresh", help="Secondary: re-import Zotero content and rebuild vector/global indexes.")
     refresh_parser.add_argument("--zotero-db", type=Path, help="Path to zotero.sqlite. Auto-discovered if omitted.")
     refresh_parser.add_argument("--storage", type=Path, help="Path to Zotero storage/. Auto-discovered if omitted.")
-    refresh_parser.add_argument("--output", type=Path, help="Output directory for the unified library. Defaults to ./output/library")
-    refresh_parser.add_argument("--vectors", type=Path, help="Vector output directory. Defaults to ./output/library/vectors-lsa")
+    refresh_parser.add_argument("--output", type=Path, help="Output directory for the canonical corpus. Defaults to ./output/corpus")
+    refresh_parser.add_argument("--vectors", type=Path, help="Vector output directory. Defaults to ./output/corpus/vectors-lsa")
     refresh_parser.add_argument("--global-index", type=Path, help="Unified paper index path. Defaults to ./output/global.sqlite")
     refresh_parser.add_argument("--chunk-size", type=int, default=1800, help="Target chunk size in characters")
     refresh_parser.add_argument(
@@ -1034,23 +1104,16 @@ def build_parser() -> argparse.ArgumentParser:
     refresh_parser.add_argument("--batch-size", type=int, default=64, help="Batch size for embedding generation")
     refresh_parser.set_defaults(func=_refresh_command)
 
-    search_parser = subparsers.add_parser("search", help="Search a built library.")
-    search_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/library/library.sqlite")
-    search_parser.add_argument("query", help="FTS query")
-    search_parser.add_argument("--limit", type=int, default=10, help="Maximum number of matches")
-    search_parser.add_argument("--json", action="store_true", help="Emit JSON results")
-    search_parser.set_defaults(func=_search_command)
+    chunk_search_parser = subparsers.add_parser("search-chunks", help="Secondary: search chunk-level fulltext matches inside the local corpus.")
+    chunk_search_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/corpus/library.sqlite")
+    chunk_search_parser.add_argument("query", help="FTS query")
+    chunk_search_parser.add_argument("--limit", type=int, default=10, help="Maximum number of matches")
+    chunk_search_parser.add_argument("--json", action="store_true", help="Emit JSON results")
+    chunk_search_parser.set_defaults(func=_search_command)
 
-    paper_search_parser = subparsers.add_parser("search-papers", help="Search the unified paper index across local fulltext papers and metadata-only source records.")
-    paper_search_parser.add_argument("--global-index", type=Path, help="Path to the unified paper index. Defaults to ./output/global.sqlite")
-    paper_search_parser.add_argument("query", help="Paper-level search query")
-    paper_search_parser.add_argument("--limit", type=int, default=10, help="Maximum number of matches")
-    paper_search_parser.add_argument("--json", action="store_true", help="Emit JSON results")
-    paper_search_parser.set_defaults(func=_search_papers_command)
-
-    vectorize_parser = subparsers.add_parser("vectorize", help="Build a vector index from chunk text.")
-    vectorize_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/library/library.sqlite")
-    vectorize_parser.add_argument("--output", type=Path, help="Output directory for vectors. Defaults to ./output/library/vectors-lsa")
+    vectorize_parser = subparsers.add_parser("vectorize", help="Secondary: build a vector index from chunk text.")
+    vectorize_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/corpus/library.sqlite")
+    vectorize_parser.add_argument("--output", type=Path, help="Output directory for vectors. Defaults to ./output/corpus/vectors-lsa")
     vectorize_parser.add_argument(
         "--backend",
         choices=["lsa", "sentence-transformers"],
@@ -1067,17 +1130,17 @@ def build_parser() -> argparse.ArgumentParser:
     vectorize_parser.add_argument("--batch-size", type=int, default=64, help="Batch size for embedding generation")
     vectorize_parser.set_defaults(func=_vectorize_command)
 
-    vector_search_parser = subparsers.add_parser("vector-search", help="Search the vector index only.")
-    vector_search_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/library/library.sqlite")
-    vector_search_parser.add_argument("--vectors", type=Path, help="Path to a vector index directory. Defaults to ./output/library/vectors-lsa")
+    vector_search_parser = subparsers.add_parser("vector-search", help="Secondary: search the vector index only.")
+    vector_search_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/corpus/library.sqlite")
+    vector_search_parser.add_argument("--vectors", type=Path, help="Path to a vector index directory. Defaults to ./output/corpus/vectors-lsa")
     vector_search_parser.add_argument("query", help="Semantic search query")
     vector_search_parser.add_argument("--limit", type=int, default=10, help="Maximum number of matches")
     vector_search_parser.add_argument("--json", action="store_true", help="Emit JSON results")
     vector_search_parser.set_defaults(func=_vector_search_command)
 
-    hybrid_parser = subparsers.add_parser("hybrid-search", help="Combine FTS and vector search.")
-    hybrid_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/library/library.sqlite")
-    hybrid_parser.add_argument("--vectors", type=Path, help="Path to a vector index directory. Defaults to ./output/library/vectors-lsa")
+    hybrid_parser = subparsers.add_parser("hybrid-search", help="Secondary: combine FTS and vector search.")
+    hybrid_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/corpus/library.sqlite")
+    hybrid_parser.add_argument("--vectors", type=Path, help="Path to a vector index directory. Defaults to ./output/corpus/vectors-lsa")
     hybrid_parser.add_argument("query", help="Hybrid search query")
     hybrid_parser.add_argument("--limit", type=int, default=10, help="Maximum number of matches")
     hybrid_parser.add_argument("--fts-candidates", type=int, default=30, help="How many FTS hits to fuse")
@@ -1088,9 +1151,9 @@ def build_parser() -> argparse.ArgumentParser:
     hybrid_parser.add_argument("--json", action="store_true", help="Emit JSON results")
     hybrid_parser.set_defaults(func=_hybrid_search_command)
 
-    ask_parser = subparsers.add_parser("ask", help="Return deduplicated paper-level results for a natural-language query.")
-    ask_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/library/library.sqlite")
-    ask_parser.add_argument("--vectors", type=Path, help="Path to a vector index directory. Defaults to ./output/library/vectors-lsa")
+    ask_parser = subparsers.add_parser("ask", help="Secondary: return deduplicated paper-level results for a natural-language query.")
+    ask_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/corpus/library.sqlite")
+    ask_parser.add_argument("--vectors", type=Path, help="Path to a vector index directory. Defaults to ./output/corpus/vectors-lsa")
     ask_parser.add_argument("query", help="Natural-language literature query")
     ask_parser.add_argument("--papers", type=int, default=10, help="How many distinct papers to return")
     ask_parser.add_argument("--evidence-per-paper", type=int, default=2, help="How many supporting chunks to show for each paper")
@@ -1102,33 +1165,8 @@ def build_parser() -> argparse.ArgumentParser:
     ask_parser.add_argument("--json", action="store_true", help="Emit JSON results")
     ask_parser.set_defaults(func=_ask_command)
 
-    collect_parser = subparsers.add_parser(
-        "collect",
-        help="Collect metadata across providers into one search folder, keeping provider on each item.",
-    )
-    collect_parser.add_argument("query", help="Topic query, for example 'cis-stilbene photodynamics'")
-    collect_parser.add_argument("--output", type=Path, help="Metadata query root directory. Defaults to ./output/metadata")
-    collect_parser.add_argument("--rows", type=int, default=100, help="How many metadata records to collect")
-    collect_parser.add_argument("--from-pub-date", help="Optional lower publication date bound, YYYY-MM-DD")
-    collect_parser.add_argument("--until-pub-date", help="Optional upper publication date bound, YYYY-MM-DD")
-    collect_parser.add_argument("--provider", help="Optional provider filter such as acs or aip")
-    collect_parser.add_argument("--zotero-db", type=Path, help="Optional path to zotero.sqlite for local-library status checks")
-    collect_parser.add_argument("--mailto", default="metadata@example.com", help="Contact email passed to metadata APIs")
-    collect_parser.add_argument("--crossref-delay", type=float, default=1.0, help="Seconds to sleep between Crossref page requests")
-    collect_parser.add_argument("--openalex-delay", type=float, default=0.5, help="Seconds to sleep between OpenAlex lookups")
-    collect_parser.add_argument("--openalex-workers", type=int, default=1, help="Number of OpenAlex lookup workers. Default stays at 1.")
-    collect_parser.add_argument("--global-index", type=Path, help="Unified paper index path. Defaults to ./output/global.sqlite")
-    collect_parser.set_defaults(func=_collect_command)
-
-    hydrate_parser = subparsers.add_parser(
-        "hydrate",
-        help="Hydrate full text from one metadata search folder, grouping items by provider internally.",
-    )
-    _add_hydrate_arguments(hydrate_parser)
-    hydrate_parser.set_defaults(func=_hydrate_command)
-
-    show_parser = subparsers.add_parser("show", help="Show one paper record from the built library.")
-    show_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/library/library.sqlite")
+    show_parser = subparsers.add_parser("show", help="Secondary: show one paper record from the local corpus.")
+    show_parser.add_argument("--index", type=Path, help="Path to library.sqlite. Defaults to ./output/corpus/library.sqlite")
     show_parser.add_argument("corpus_id", help="Corpus id such as lib1-ABCD1234")
     show_parser.set_defaults(func=_show_command)
     return parser
@@ -1139,6 +1177,6 @@ def main() -> int:
     argv = sys.argv[1:]
     argv = _rewrite_collect_acs_alias(argv)
     if argv and argv[0] == "hydrate-acs":
-        argv = ["hydrate", *argv[1:]]
+        argv = ["fetch", *argv[1:]]
     args = parser.parse_args(argv)
     return args.func(args)

@@ -65,12 +65,12 @@ def default_output_dir(cwd: Path | None = None) -> Path:
     env_path = _env_path("LETTER_READER_OUTPUT")
     if env_path:
         return env_path
-    return (base / "output" / "library").resolve()
+    return (base / "output" / "corpus").resolve()
 
 
 def legacy_output_dir(cwd: Path | None = None) -> Path:
     base = cwd or Path.cwd()
-    return (base / "output" / "corpus").resolve()
+    return (base / "output" / "library").resolve()
 
 
 def default_index_path(cwd: Path | None = None) -> Path:
@@ -149,7 +149,7 @@ def resolve_index_path(path: Path | None = None, cwd: Path | None = None) -> Pat
         if legacy.exists():
             return legacy
     raise FileNotFoundError(
-        f"Could not find library index at {resolved}. Pass --index or run `letter-reader build` first."
+        f"Could not find corpus index at {resolved}. Pass --index or run `letter-reader import-zotero` first."
     )
 
 
@@ -187,7 +187,7 @@ def resolve_global_index_path(path: Path | None = None, cwd: Path | None = None)
     if resolved.exists():
         return resolved
     raise FileNotFoundError(
-        f"Could not find global index at {resolved}. Run `letter-reader build`, `letter-reader collect`, or `letter-reader refresh` first."
+        f"Could not find global index at {resolved}. Run `letter-reader collect`, `letter-reader fetch`, `letter-reader import-zotero`, or `letter-reader refresh` first."
     )
 
 
